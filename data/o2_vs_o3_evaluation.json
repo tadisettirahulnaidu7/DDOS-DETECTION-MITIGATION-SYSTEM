@@ -1,0 +1,123 @@
+{
+  "o2_reference": {
+    "binary_accuracy_pct": 100.0,
+    "flash_crowd_false_positive_pct": 0.0,
+    "latency_p50_ms": 0.0007,
+    "latency_p95_ms": 0.0019,
+    "latency_p99_ms": 0.0026
+  },
+  "o3_multiclass_candidate": {
+    "multiclass_accuracy_pct": 100.0,
+    "binary_accuracy_pct": 100.0,
+    "attack_type_detection_rate_pct": 100.0,
+    "flash_crowd_false_positive_pct": 0.0,
+    "latency_p50_ms": 6.9214,
+    "latency_p95_ms": 7.636,
+    "latency_p99_ms": 8.6002,
+    "classification_report": {
+      "BENIGN": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 112.0
+      },
+      "DNS_AMP": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 112.0
+      },
+      "FLASH_CROWD": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 113.0
+      },
+      "HTTP_FLOOD": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 113.0
+      },
+      "SYN_FLOOD": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 113.0
+      },
+      "UDP_AMP": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 112.0
+      },
+      "accuracy": 1.0,
+      "macro avg": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 675.0
+      },
+      "weighted avg": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 675.0
+      }
+    },
+    "confusion_matrix": [
+      [
+        112,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        113,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        113,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        113,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        112,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        112
+      ]
+    ]
+  },
+  "ablation_per_ip_only": {
+    "multiclass_accuracy_pct": 97.04,
+    "flash_crowd_false_positive_pct": 0.0
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "executed_utc": "2026-11-29T17:15:28.332302",
+  "tests": {
+    "FR-1": "PASS (invalid CIC-DDoS2019 schema/units rejected)",
+    "AC-1_KPI-3": {
+      "status": "PASS",
+      "trials": 32,
+      "p50_ms": 22.626,
+      "p95_ms": 26.681,
+      "p99_ms": 28.117
+    },
+    "NT-1_KPI-2_KPI-4": {
+      "status": "PASS",
+      "flash_crowd_blocked_count": 0,
+      "source_ip_entropy": 4.17,
+      "destination_path_entropy": 2.322
+    },
+    "NT-2_O3_Diversity": {
+      "status": "PASS",
+      "detected_attack_types": {
+        "172.16.0.10": "UDP_AMP",
+        "172.16.0.11": "SYN_FLOOD",
+        "172.16.0.12": "UDP_AMP"
+      },
+      "enforced_429_counts": {
+        "172.16.0.10": 38,
+        "172.16.0.11": 42,
+        "172.16.0.12": 42
+      }
+    },
+    "NT-3_FR-7": {
+      "status": "PASS",
+      "recovery_latency_ms": 7.725
+    },
+    "NT-4": "PASS (unauth admin blocked 403; XFF spoofing ignored)",
+    "NT-5": "PASS (revoke and expiry propagated coherently across cache and SQLite)"
+  }
+}

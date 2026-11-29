@@ -1,0 +1,23 @@
+{
+  "source_type": "CIC-DDoS2019_SCHEMA_ALIGNED_SYNTHETIC",
+  "source_url": "https://www.unb.ca/cic/datasets/ddos-2019.html",
+  "files": [
+    "cic_ddos2019_schema_aligned.csv"
+  ],
+  "note": "Generated using CIC-DDoS2019 schema & units because raw CSVs were absent.",
+  "access_utc": "2026-11-29T17:13:45.428366+00:00",
+  "quality_gate": {
+    "schema_version": "3.0.0-cyber14",
+    "initial_rows": 2700,
+    "valid_rows": 2700,
+    "dropped_rows": 0,
+    "label_distribution": {
+      "BENIGN": 450,
+      "FLASH_CROWD": 450,
+      "HTTP_FLOOD": 450,
+      "SYN_FLOOD": 450,
+      "UDP_AMP": 450,
+      "DNS_AMP": 450
+    }
+  }
+}

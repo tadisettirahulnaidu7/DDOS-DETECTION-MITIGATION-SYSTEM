@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CYBER-14 DDoS Detection &amp; Mitigation Dashboard</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; background:#0f1117; color:#e6edf3; margin:0; padding:20px; }
+  h1 { color:#58a6ff; font-size:22px; margin:0 0 12px; }
+  h3 { margin:0 0 10px; font-size:15px; color:#c9d1d9; }
+  .banner { display:flex; justify-content:space-between; align-items:center; padding:12px 16px; border-radius:8px; margin-bottom:18px; font-size:13px; border:1px solid; gap:12px; flex-wrap:wrap; }
+  .banner.normal { background:#0d2818; border-color:#238636; color:#7ee787; }
+  .banner.degraded { background:#3b2300; border-color:#d29922; color:#ffdf6b; }
+  .controls { display:flex; gap:8px; align-items:center; }
+  input[type="password"] { background:#0d1117; border:1px solid #30363d; color:#e6edf3; padding:6px 10px; border-radius:6px; font-size:12px; width:175px; }
+  button { background:#238636; color:#fff; border:none; padding:7px 12px; border-radius:6px; cursor:pointer; font-size:12px; font-weight:600; }
+  button:disabled { opacity:0.5; cursor:not-allowed; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(165px, 1fr)); gap:12px; margin-bottom:18px; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:14px 16px; }
+  .card h2 { margin:0; font-size:24px; color:#f0f6fc; }
+  .card p { margin:5px 0 0; color:#8b949e; font-size:12px; }
+  .telemetry-strip { display:flex; gap:22px; flex-wrap:wrap; background:#161b22; border:1px solid #30363d; border-radius:8px; padding:12px 16px; margin-bottom:18px; font-size:13px; }
+  .telemetry-strip span strong { color:#58a6ff; }
+  section { background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:15px; margin-bottom:20px; overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { padding:7px 9px; border-bottom:1px solid #21262d; text-align:left; white-space:nowrap; }
+  th { background:#161b22; color:#58a6ff; }
+  .allow { color:#3fb950; font-weight:600; }
+  .flash { color:#58a6ff; font-weight:600; }
+  .ratelimit, .active { color:#f85149; font-weight:700; }
+  .monitor { color:#d29922; font-weight:600; }
+  .expired, .revoked { color:#8b949e; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11.5px; }
+</style>
+</head>
+<body>
+
+<h1>CYBER-14 — DDoS Detection, Attack Classification &amp; Mitigation</h1>
+
+<div id="modeBanner" class="banner normal">
+  <div>
+    <strong>Mode: <span id="systemMode">NORMAL</span></strong> ·
+    Model: <span id="modelVersion">-</span> ·
+    <span id="degradedReason">Operating within latency and accuracy envelope.</span>
+  </div>
+  <div class="controls">
+    <input id="adminToken" type="password" placeholder="X-Admin-Token (for recovery)">
+    <button id="recoverBtn" onclick="triggerRecovery()">Verify &amp; Recover</button>
+  </div>
+</div>
+
+<div class="cards">
+  <div class="card"><h2 id="blockedCount">0</h2><p>Active Mitigated IPs</p></div>
+  <div class="card"><h2 id="lastAttackType">-</h2><p>Last Attack Class</p></div>
+  <div class="card"><h2 id="lastAction">-</h2><p>Last Policy Action</p></div>
+  <div class="card"><h2 id="latencyP50">0.0 ms</h2><p>Detection Latency p50</p></div>
+  <div class="card"><h2 id="latencyP95">0.0 ms</h2><p>Detection Latency p95</p></div>
+  <div class="card"><h2 id="serverTime">-</h2><p>Server Time</p></div>
+</div>
+
+<div class="telemetry-strip">
+  <span>Multi-IP Window (10s) — Active IPs: <strong id="activeIps">0</strong></span>
+  <span>Global Req/10s: <strong id="globalReqs">0</strong></span>
+  <span>Source IP Entropy: <strong id="srcEntropy">0.000</strong></span>
+  <span>Norm. IP Entropy: <strong id="normEntropy">0.000</strong></span>
+  <span>Path Entropy: <strong id="pathEntropy">0.000</strong></span>
+  <span>Top IP Share: <strong id="topShare">0.000</strong></span>
+  <span>p99 Latency: <strong id="latencyP99">0.0 ms</strong></span>
+</div>
+
+<section>
+  <h3>Active &amp; Historical Mitigations (O3 Enforcement / NT-5 Coherence)</h3>
+  <table id="blockedTable">
+    <thead>
+      <tr><th>IP</th><th>Attack Type</th><th>Status</th><th>Reason</th><th>Blocked At</th><th>Expires In (s)</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section>
+  <h3>Recent Streaming Detections (Most Recent First)</h3>
+  <table id="eventsTable">
+    <thead>
+      <tr>
+        <th>Time</th><th>IP</th><th>Path</th><th>Reqs/10s</th>
+        <th>Src Entropy</th><th>Path Entropy</th><th>Attack Type</th>
+        <th>Conf</th><th>Latency</th><th>Action</th><th>HTTP</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section>
+  <h3>Immutable Audit &amp; Recovery Evidence (NT-1 to NT-5 Hash Chain)</h3>
+  <table id="auditTable">
+    <thead>
+      <tr><th>Time</th><th>Event</th><th>Severity</th><th>IP</th><th>Details</th><th>SHA-256 Chain</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<script>
+function escapeHtml(val) {
+  return String(val ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function actionClass(action) {
+  if (action === "ALLOW") return "allow";
+  if (action === "FLASH_CROWD_ALLOW") return "flash";
+  if (action === "RATE_LIMIT" || action === "REJECTED_429") return "ratelimit";
+  if (action === "MONITOR") return "monitor";
+  return "";
+}
+
+async function triggerRecovery() {
+  const token = document.getElementById("adminToken").value.trim();
+  const res = await fetch("/api/system/recover", {
+    method: "POST",
+    headers: token ? { "X-Admin-Token": token } : {},
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Recovery rejected" }));
+    document.getElementById("degradedReason").textContent = "Recovery denied: " + (err.detail || res.status);
+    return;
+  }
+  await refresh();
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/dashboard-data");
+    const data = await res.json();
+
+    const banner = document.getElementById("modeBanner");
+    const isDegraded = data.system_mode === "DEGRADED_SAFE";
+    banner.className = "banner " + (isDegraded ? "degraded" : "normal");
+    document.getElementById("systemMode").textContent = data.system_mode;
+    document.getElementById("modelVersion").textContent = data.model_version;
+    document.getElementById("degradedReason").textContent = isDegraded
+      ? (data.degraded_reason || "Degraded-safe fallback active")
+      : (data.last_recovery_time_ms != null
+          ? `Recovered cleanly (${data.last_recovery_time_ms} ms warmup check).`
+          : "Operating within latency and accuracy envelope.");
+
+    document.getElementById("blockedCount").textContent = data.currently_blocked_count;
+    document.getElementById("latencyP50").textContent = data.latency_stats.p50_ms.toFixed(2) + " ms";
+    document.getElementById("latencyP95").textContent = data.latency_stats.p95_ms.toFixed(2) + " ms";
+    document.getElementById("latencyP99").textContent = data.latency_stats.p99_ms.toFixed(2) + " ms";
+    document.getElementById("serverTime").textContent = new Date(data.server_time).toLocaleTimeString();
+
+    const agg = data.aggregate_telemetry;
+    document.getElementById("activeIps").textContent = agg.active_source_ips_last_10s;
+    document.getElementById("globalReqs").textContent = agg.global_requests_last_10s;
+    document.getElementById("srcEntropy").textContent = agg.source_ip_entropy.toFixed(3);
+    document.getElementById("normEntropy").textContent = agg.normalized_source_ip_entropy.toFixed(3);
+    document.getElementById("pathEntropy").textContent = agg.destination_path_entropy.toFixed(3);
+    document.getElementById("topShare").textContent = agg.top_ip_traffic_share.toFixed(3);
+
+    if (data.recent_detections.length > 0) {
+      const latest = data.recent_detections[0];
+      document.getElementById("lastAttackType").textContent = latest.attack_type ?? "-";
+      document.getElementById("lastAction").textContent = latest.action ?? "-";
+    }
+
+    const blockedBody = document.querySelector("#blockedTable tbody");
+    blockedBody.innerHTML = data.blocked_ips.map(r => `
+      <tr>
+        <td>${escapeHtml(r.ip)}</td>
+        <td>${escapeHtml(r.attack_type)}</td>
+        <td class="${escapeHtml(r.status).toLowerCase()}">${escapeHtml(r.status)}</td>
+        <td>${escapeHtml(r.reason)}</td>
+        <td>${new Date(r.blocked_at).toLocaleTimeString()}</td>
+        <td>${r.remaining_seconds}</td>
+      </tr>
+    `).join("");
+
+    const eventsBody = document.querySelector("#eventsTable tbody");
+    eventsBody.innerHTML = data.recent_detections.map(r => `
+      <tr>
+        <td>${new Date(r.timestamp).toLocaleTimeString()}</td>
+        <td>${escapeHtml(r.ip)}</td>
+        <td class="mono">${escapeHtml(r.path)}</td>
+        <td>${r.requests_last_10s ?? "-"}</td>
+        <td>${r.source_ip_entropy != null ? Number(r.source_ip_entropy).toFixed(2) : "-"}</td>
+        <td>${r.destination_path_entropy != null ? Number(r.destination_path_entropy).toFixed(2) : "-"}</td>
+        <td><strong>${escapeHtml(r.attack_type ?? "-")}</strong></td>
+        <td>${r.confidence != null ? Number(r.confidence).toFixed(2) : "-"}</td>
+        <td>${r.latency_ms != null ? Number(r.latency_ms).toFixed(2) + " ms" : "-"}</td>
+        <td class="${actionClass(r.action)}">${escapeHtml(r.action ?? "-")}</td>
+        <td>${r.http_status ?? "-"}</td>
+      </tr>
+    `).join("");
+
+    const auditBody = document.querySelector("#auditTable tbody");
+    auditBody.innerHTML = data.audit_events.map(r => `
+      <tr>
+        <td>${new Date(r.timestamp).toLocaleTimeString()}</td>
+        <td><strong>${escapeHtml(r.event_type)}</strong></td>
+        <td>${escapeHtml(r.severity)}</td>
+        <td>${escapeHtml(r.ip ?? "-")}</td>
+        <td class="mono">${escapeHtml(r.details)}</td>
+        <td class="mono">${escapeHtml((r.record_hash || "").slice(0, 14))}…</td>
+      </tr>
+    `).join("");
+  } catch (err) {
+    console.error("Dashboard refresh failed:", err);
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

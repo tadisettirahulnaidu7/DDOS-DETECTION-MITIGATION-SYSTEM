@@ -1,0 +1,872 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+app.py/
+  app.py
+features.py/
+  features.py
+predict_demo.py/
+  predict_demo.py
+static/
+  dashboard.html/
+    dashboard.html
+test_burst.py/
+  test_burst.py
+test_mitigation_check.py/
+  test_mitigation_check.py
+test_recovery_wait.py/
+  test_recovery_wait.py
+test_traffic.py/
+  test_traffic.py
+train_model.py/
+  train_model.py
+view_logs.py/
+  view_logs.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="app.py/app.py">
+"""
+Local DDoS detection + mitigation prototype (v2).
+
+HONEST SUMMARY OF WHAT THIS DOES:
+- Measures real HTTP request timing/behaviour per source IP
+  (request count, rate, gap between requests, path variety).
+- Feeds those measured features into a RandomForest model trained
+  on SYNTHETIC data (see src/train_model.py) to get a prediction.
+- If the model predicts DDOS with high confidence, this server
+  ACTUALLY enforces a temporary local rate limit: it returns real
+  HTTP 429 responses to that IP until the block expires.
+- Everything is logged to SQLite for the dashboard and for review.
+
+WHAT THIS DOES NOT DO (yet):
+- It has not been tested against real distributed attack traffic.
+- It does not distinguish attacks from legitimate flash crowds
+  (that requires multi-IP aggregate analysis, future work).
+- It only protects one demo endpoint (/api/data), not a real service.
+"""
+
+import sqlite3
+from collections import defaultdict, deque
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import HTMLResponse
+
+try:
+    from src.features import FEATURE_COLUMNS, compute_features_from_history
+except ImportError:
+    from features import FEATURE_COLUMNS, compute_features_from_history
+
+# ---------------- Configuration ----------------
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = BASE_DIR / "models" / "ddos_model_v2.joblib"
+DB_PATH = BASE_DIR / "data" / "traffic_v2.db"
+CONFIDENCE_THRESHOLD = 0.75
+BLOCK_DURATION_SECONDS = 30  # short on purpose, so recovery can be demoed quickly
+
+app = FastAPI(title="Local DDoS Detection & Mitigation Prototype (v2)")
+model = None
+model_error = None
+
+try:
+    import pandas as pd
+    from joblib import load
+
+    model = load(str(MODEL_PATH))
+except (ImportError, OSError) as exc:
+    pd = None
+    model_error = f"{type(exc).__name__}: {exc}"
+
+# In-memory per-IP request history: ip -> deque[(timestamp, path)]
+request_history = defaultdict(lambda: deque(maxlen=2000))
+
+# In-memory active blocks: ip -> blocked_until (datetime)
+blocked_ips_memory = {}
+
+
+# ---------------- Database setup ----------------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT,
+            path TEXT,
+            timestamp TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS detections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT,
+            prediction TEXT,
+            confidence REAL,
+            action TEXT,
+            requests_last_10s INTEGER,
+            requests_per_second REAL,
+            mean_interarrival_seconds REAL,
+            unique_paths_last_10s INTEGER,
+            http_status INTEGER,
+            timestamp TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS blocked_ips (
+            ip TEXT PRIMARY KEY,
+            blocked_until TEXT,
+            reason TEXT,
+            blocked_at TEXT
+        )
+    """)
+
+    conn.commit()
+    conn.close()
+
+
+def load_active_blocks():
+    """On startup, re-load any blocks that haven't expired yet."""
+    now = datetime.now()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT ip, blocked_until FROM blocked_ips")
+    rows = cur.fetchall()
+    conn.close()
+
+    for ip, blocked_until_str in rows:
+        blocked_until = datetime.fromisoformat(blocked_until_str)
+        if blocked_until > now:
+            blocked_ips_memory[ip] = blocked_until
+
+
+init_db()
+load_active_blocks()
+
+
+# ---------------- Helpers ----------------
+def check_block(ip, now):
+    """Returns blocked_until datetime if IP is currently blocked, else None."""
+    blocked_until = blocked_ips_memory.get(ip)
+    if blocked_until is None:
+        return None
+    if now >= blocked_until:
+        del blocked_ips_memory[ip]
+        return None
+    return blocked_until
+
+
+def save_block(ip, blocked_until, reason, now):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO blocked_ips (ip, blocked_until, reason, blocked_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(ip) DO UPDATE SET
+            blocked_until=excluded.blocked_until,
+            reason=excluded.reason,
+            blocked_at=excluded.blocked_at
+    """, (ip, blocked_until.isoformat(), reason, now.isoformat()))
+    conn.commit()
+    conn.close()
+
+
+def log_detection(ip, prediction, confidence, action, feats, now, http_status):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO detections (
+            ip, prediction, confidence, action,
+            requests_last_10s, requests_per_second,
+            mean_interarrival_seconds, unique_paths_last_10s,
+            http_status, timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        ip,
+        prediction,
+        confidence,
+        action,
+        feats["requests_last_10s"] if feats else None,
+        feats["requests_per_second"] if feats else None,
+        feats["mean_interarrival_seconds"] if feats else None,
+        feats["unique_paths_last_10s"] if feats else None,
+        http_status,
+        now.isoformat(),
+    ))
+    conn.commit()
+    conn.close()
+
+
+def fallback_prediction(feats):
+    """Small deterministic policy when native ML dependencies are unavailable."""
+    ddos_pattern = (
+        feats["requests_last_10s"] >= 40
+        and feats["requests_per_second"] >= 4
+        and feats["mean_interarrival_seconds"] <= 1.0
+        and feats["unique_paths_last_10s"] <= 2
+    )
+    return ("DDOS", 0.95) if ddos_pattern else ("BENIGN", 0.95)
+
+
+def predict_request(feats):
+    if model is None:
+        return fallback_prediction(feats)
+
+    X = pd.DataFrame([feats], columns=FEATURE_COLUMNS)
+    prediction = model.predict(X)[0]
+    confidence = float(model.predict_proba(X).max())
+    return prediction, confidence
+
+
+# ---------------- Routes ----------------
+@app.get("/")
+def home():
+    return {
+        "message": "Local DDoS detection & mitigation prototype is running",
+        "dashboard": "http://127.0.0.1:8000/dashboard",
+        "docs": "http://127.0.0.1:8000/docs",
+        "notice": "LOCAL SYNTHETIC PROTOTYPE - not validated on real-world traffic",
+        "model_mode": "ML model" if model is not None else "safe fallback",
+    }
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "model_mode": "ML model" if model is not None else "safe fallback",
+        "model_error": model_error,
+    }
+
+
+@app.get("/api/data")
+def get_data(request: Request):
+    ip = request.client.host
+    path = request.url.path
+    now = datetime.now()
+
+    # 1. Enforce any ACTIVE mitigation first (this is the real rate limit).
+    blocked_until = check_block(ip, now)
+    if blocked_until is not None:
+        remaining = (blocked_until - now).total_seconds()
+        log_detection(ip, "BLOCKED", None, "REJECTED_429", None, now, http_status=429)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": "Too many requests. Temporary local mitigation active.",
+                "retry_after_seconds": round(remaining, 1),
+            },
+        )
+
+    # 2. Record the raw request.
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO requests (ip, path, timestamp) VALUES (?, ?, ?)",
+        (ip, path, now.isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+    request_history[ip].append((now, path))
+
+    # 3. Compute the SAME features used in training.
+    feats = compute_features_from_history(request_history[ip], now)
+
+    # 4. Get the ML prediction (independent of any policy decision).
+    prediction, confidence = predict_request(feats)
+
+    # 5. Apply mitigation POLICY based on prediction + confidence.
+    #    (This is a separate, explicit rule — not hidden inside the model.)
+    if prediction == "BENIGN":
+        action = "ALLOW"
+    elif confidence >= CONFIDENCE_THRESHOLD:
+        action = "RATE_LIMIT"
+    else:
+        action = "MONITOR"
+
+    mitigation_expires_in = None
+    if action == "RATE_LIMIT":
+        blocked_until_new = now + timedelta(seconds=BLOCK_DURATION_SECONDS)
+        blocked_ips_memory[ip] = blocked_until_new
+        save_block(
+            ip, blocked_until_new,
+            f"ML flagged DDOS-like pattern (confidence={confidence:.2f})",
+            now,
+        )
+        mitigation_expires_in = BLOCK_DURATION_SECONDS
+
+    log_detection(ip, prediction, confidence, action, feats, now, http_status=200)
+
+    return {
+        "ip": ip,
+        "prediction": prediction,
+        "confidence": round(confidence, 3),
+        "action": action,
+        "features": feats,
+        "mitigation_active": action == "RATE_LIMIT",
+        "mitigation_expires_in_seconds": mitigation_expires_in,
+        "message": "Request processed.",
+    }
+
+
+@app.post("/api/unblock/{ip}")
+def unblock_ip(ip: str):
+    """Manual override for demo/testing purposes."""
+    existed = ip in blocked_ips_memory
+    if existed:
+        del blocked_ips_memory[ip]
+
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM blocked_ips WHERE ip = ?", (ip,))
+    deleted = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+
+    existed = existed or deleted
+    return {"ip": ip, "was_blocked": existed, "message": "Unblocked (if it was blocked)."}
+
+
+@app.get("/dashboard-data")
+def dashboard_data():
+    now = datetime.now()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+
+    cur.execute("SELECT * FROM detections ORDER BY id DESC LIMIT 30")
+    detections = [dict(row) for row in cur.fetchall()]
+
+    cur.execute("SELECT * FROM blocked_ips ORDER BY blocked_at DESC LIMIT 20")
+    blocked_rows = [dict(row) for row in cur.fetchall()]
+    conn.close()
+
+    for row in blocked_rows:
+        blocked_until = datetime.fromisoformat(row["blocked_until"])
+        remaining = (blocked_until - now).total_seconds()
+        row["status"] = "ACTIVE" if remaining > 0 else "EXPIRED"
+        row["remaining_seconds"] = max(0, round(remaining, 1))
+
+    return {
+        "server_time": now.isoformat(),
+        "recent_detections": detections,
+        "blocked_ips": blocked_rows,
+        "currently_blocked_count": sum(1 for r in blocked_rows if r["status"] == "ACTIVE"),
+        "notice": "LOCAL SYNTHETIC PROTOTYPE - not validated on real-world DDoS traffic",
+    }
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard_page():
+    dashboard_path = BASE_DIR / "src" / "static" / "dashboard.html"
+    with dashboard_path.open("r", encoding="utf-8") as f:
+        return f.read()
+</file>
+
+<file path="features.py/features.py">
+"""
+Single source of truth for the feature set used by both training
+(src/train_model.py) and live inference (src/app.py).
+
+IMPORTANT HONESTY NOTE:
+These are HTTP-request-level behavioural features computed from
+request timestamps and paths seen by this FastAPI server. They are
+NOT network packet/flow statistics (no real SYN flags, no real
+packet sizes). This keeps training and live data consistent and
+truthful, which the previous version of this project did not do.
+"""
+
+WINDOW_SECONDS = 10
+
+FEATURE_COLUMNS = [
+    "requests_last_10s",
+    "requests_per_second",
+    "mean_interarrival_seconds",
+    "unique_paths_last_10s",
+]
+
+
+def compute_features_from_history(history, now):
+    """
+    history: iterable of (timestamp: datetime, path: str) tuples for ONE
+             client IP. Should already include the current request.
+    now:     datetime of the current request (used to define the window).
+
+    Returns a dict with keys exactly matching FEATURE_COLUMNS, in order.
+    """
+    recent = [
+        (t, p) for (t, p) in history
+        if (now - t).total_seconds() <= WINDOW_SECONDS
+    ]
+    recent.sort(key=lambda item: item[0])
+
+    requests_last_10s = len(recent)
+    requests_per_second = requests_last_10s / WINDOW_SECONDS
+
+    if requests_last_10s >= 2:
+        timestamps = [t for t, _ in recent]
+        gaps = [
+            (timestamps[i + 1] - timestamps[i]).total_seconds()
+            for i in range(len(timestamps) - 1)
+        ]
+        mean_interarrival_seconds = sum(gaps) / len(gaps)
+    else:
+        # Not enough points in the window to measure spacing.
+        # Treat as "slow" (benign-like) by default.
+        mean_interarrival_seconds = float(WINDOW_SECONDS)
+
+    unique_paths_last_10s = len({p for _, p in recent})
+
+    return {
+        "requests_last_10s": requests_last_10s,
+        "requests_per_second": requests_per_second,
+        "mean_interarrival_seconds": mean_interarrival_seconds,
+        "unique_paths_last_10s": unique_paths_last_10s,
+    }
+</file>
+
+<file path="predict_demo.py/predict_demo.py">
+"""
+Quick sanity check: feeds two hand-made feature rows (not live traffic)
+through the trained model. Useful to confirm the model loads and the
+feature order is correct before starting the server.
+"""
+
+from joblib import load
+import pandas as pd
+
+try:
+    from src.features import FEATURE_COLUMNS
+except ImportError:
+    from features import FEATURE_COLUMNS
+
+model = load("models/ddos_model_v2.joblib")
+
+samples = pd.DataFrame([
+    {  # looks like a normal human browsing
+        "requests_last_10s": 3,
+        "requests_per_second": 0.3,
+        "mean_interarrival_seconds": 3.2,
+        "unique_paths_last_10s": 3,
+    },
+    {  # looks like a flooding script
+        "requests_last_10s": 180,
+        "requests_per_second": 18.0,
+        "mean_interarrival_seconds": 0.05,
+        "unique_paths_last_10s": 1,
+    },
+], columns=FEATURE_COLUMNS)
+
+predictions = model.predict(samples)
+probabilities = model.predict_proba(samples).max(axis=1)
+
+for i, prediction in enumerate(predictions):
+    action = "ALLOW" if prediction == "BENIGN" else "RATE_LIMIT"
+    print(
+        f"Sample {i+1}: Prediction={prediction}, "
+        f"Confidence={probabilities[i]:.2f}, Action={action}"
+    )
+</file>
+
+<file path="static/dashboard.html/dashboard.html">
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Local DDoS Detection - Dashboard</title>
+<style>
+  body { font-family: Arial, sans-serif; background:#0f1117; color:#e6e6e6; margin:0; padding:20px; }
+  h1 { color:#58a6ff; font-size:22px; }
+  .notice { background:#3b2f00; border:1px solid #b58900; color:#ffdf6b; padding:10px 15px; border-radius:6px; margin-bottom:20px; font-size:13px; }
+  .cards { display:flex; gap:15px; margin-bottom:25px; flex-wrap:wrap; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:15px 20px; min-width:160px; }
+  .card h2 { margin:0; font-size:28px; }
+  .card p { margin:5px 0 0; color:#8b949e; font-size:13px; }
+  table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
+  th, td { padding:6px 10px; border-bottom:1px solid #30363d; text-align:left; }
+  th { background:#161b22; color:#58a6ff; }
+  .allow { color:#3fb950; }
+  .ratelimit { color:#f85149; font-weight:bold; }
+  .monitor { color:#d29922; }
+  .active { color:#f85149; font-weight:bold; }
+  .expired { color:#8b949e; }
+  section { background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:15px; margin-bottom:25px; }
+</style>
+</head>
+<body>
+
+<h1>Local DDoS Detection &amp; Mitigation — Prototype Dashboard</h1>
+
+<div class="notice">
+  LOCAL SYNTHETIC PROTOTYPE — the model is trained on synthetic HTTP-pattern data generated
+  on this laptop. This demonstrates the detection → logging → mitigation workflow using local
+  test traffic only (127.0.0.1). It has not been evaluated against real-world DDoS traffic or
+  the CIC-DDoS2019 dataset yet.
+</div>
+
+<div class="cards">
+  <div class="card"><h2 id="blockedCount">0</h2><p>Currently mitigated IPs</p></div>
+  <div class="card"><h2 id="lastPrediction">-</h2><p>Last prediction</p></div>
+  <div class="card"><h2 id="lastAction">-</h2><p>Last action</p></div>
+  <div class="card"><h2 id="serverTime">-</h2><p>Server time</p></div>
+</div>
+
+<section>
+  <h3>Mitigation status (rate limiting)</h3>
+  <table id="blockedTable">
+    <thead>
+      <tr><th>IP</th><th>Status</th><th>Reason</th><th>Blocked at</th><th>Expires in (s)</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section>
+  <h3>Recent detection events (most recent first)</h3>
+  <table id="eventsTable">
+    <thead>
+      <tr>
+        <th>Time</th><th>IP</th><th>Reqs/10s</th><th>Req/sec</th>
+        <th>Mean gap (s)</th><th>Unique paths</th>
+        <th>Prediction</th><th>Confidence</th><th>Action</th><th>HTTP</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<p style="color:#8b949e; font-size:12px;">
+  This page polls <code>/dashboard-data</code> every 2 seconds. That polling does not count as
+  test traffic against <code>/api/data</code>.
+</p>
+
+<script>
+function actionClass(action) {
+  if (action === "ALLOW") return "allow";
+  if (action === "RATE_LIMIT") return "ratelimit";
+  if (action === "MONITOR") return "monitor";
+  return "";
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/dashboard-data");
+    const data = await res.json();
+
+    document.getElementById("serverTime").textContent =
+      new Date(data.server_time).toLocaleTimeString();
+    document.getElementById("blockedCount").textContent = data.currently_blocked_count;
+
+    if (data.recent_detections.length > 0) {
+      const latest = data.recent_detections[0];
+      document.getElementById("lastPrediction").textContent = latest.prediction ?? "-";
+      document.getElementById("lastAction").textContent = latest.action ?? "-";
+    }
+
+    const blockedBody = document.querySelector("#blockedTable tbody");
+    blockedBody.innerHTML = "";
+    data.blocked_ips.forEach(row => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${row.ip}</td>
+        <td class="${row.status === 'ACTIVE' ? 'active' : 'expired'}">${row.status}</td>
+        <td>${row.reason ?? ""}</td>
+        <td>${new Date(row.blocked_at).toLocaleTimeString()}</td>
+        <td>${row.remaining_seconds}</td>
+      `;
+      blockedBody.appendChild(tr);
+    });
+
+    const eventsBody = document.querySelector("#eventsTable tbody");
+    eventsBody.innerHTML = "";
+    data.recent_detections.forEach(row => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${new Date(row.timestamp).toLocaleTimeString()}</td>
+        <td>${row.ip}</td>
+        <td>${row.requests_last_10s ?? "-"}</td>
+        <td>${row.requests_per_second != null ? row.requests_per_second.toFixed(2) : "-"}</td>
+        <td>${row.mean_interarrival_seconds != null ? row.mean_interarrival_seconds.toFixed(2) : "-"}</td>
+        <td>${row.unique_paths_last_10s ?? "-"}</td>
+        <td>${row.prediction ?? "-"}</td>
+        <td>${row.confidence != null ? Number(row.confidence).toFixed(2) : "-"}</td>
+        <td class="${actionClass(row.action)}">${row.action ?? "-"}</td>
+        <td>${row.http_status ?? "-"}</td>
+      `;
+      eventsBody.appendChild(tr);
+    });
+
+  } catch (err) {
+    console.error("Dashboard refresh failed:", err);
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+
+</body>
+</html>
+</file>
+
+<file path="test_burst.py/test_burst.py">
+import requests
+
+URL = "http://127.0.0.1:8000/api/data"
+COUNT = 80  # fixed, bounded — not an unbounded loop
+TIMEOUT = 2
+
+print(f"Sending a bounded burst of {COUNT} rapid local requests to {URL} ...")
+status_counts = {}
+last_response = None
+
+for i in range(COUNT):
+    try:
+        r = requests.get(URL, timeout=TIMEOUT)
+        status_counts[r.status_code] = status_counts.get(r.status_code, 0) + 1
+        if r.status_code == 200:
+            last_response = r.json()
+    except Exception as e:
+        print("Error:", e)
+
+print("\nBurst finished.")
+print("Status code counts:", status_counts)
+print("Last 200 response body:", last_response)
+print(
+    "\nExpected behaviour: early requests return 200 with prediction=BENIGN,\n"
+    "then as requests_last_10s rises you should see prediction=DDOS,\n"
+    "action=RATE_LIMIT, and the remaining requests in this burst return 429."
+)
+</file>
+
+<file path="test_mitigation_check.py/test_mitigation_check.py">
+import requests
+
+URL = "http://127.0.0.1:8000/api/data"
+
+print("Sending one request to check current mitigation status...")
+r = requests.get(URL, timeout=3)
+print("HTTP status:", r.status_code)
+
+if r.status_code == 429:
+    print("Body:", r.text)
+    print("\nResult: mitigation is ACTIVE. Requests are being rejected as expected.")
+else:
+    print("Body:", r.json())
+    print("\nResult: request was allowed. Mitigation is not currently active for this IP.")
+</file>
+
+<file path="test_recovery_wait.py/test_recovery_wait.py">
+import time
+import requests
+
+URL = "http://127.0.0.1:8000/api/data"
+WAIT_SECONDS = 35  # slightly more than BLOCK_DURATION_SECONDS in app.py
+
+print(f"Waiting {WAIT_SECONDS} seconds for any active mitigation to expire...")
+time.sleep(WAIT_SECONDS)
+
+r = requests.get(URL, timeout=3)
+print("HTTP status:", r.status_code)
+
+if r.status_code == 200:
+    print("Body:", r.json())
+    print("\nResult: access restored after expiry, as expected.")
+else:
+    print("Body:", r.text)
+    print("\nResult: still blocked. Try waiting a bit longer.")
+</file>
+
+<file path="test_traffic.py/test_traffic.py">
+import requests
+import time
+
+URL = "http://127.0.0.1:8000/api/data"
+COUNT = 10
+DELAY_SECONDS = 1.0
+
+print(f"Sending {COUNT} normal-rate local requests to {URL} ...")
+for i in range(COUNT):
+    try:
+        r = requests.get(URL, timeout=3)
+        print(i + 1, r.status_code, r.json())
+    except Exception as e:
+        print("Error:", e)
+    time.sleep(DELAY_SECONDS)
+
+print("\nDone. Expected: all HTTP 200, prediction mostly BENIGN, action ALLOW.")
+</file>
+
+<file path="train_model.py/train_model.py">
+"""
+Trains a RandomForest classifier on SYNTHETIC HTTP-request behaviour
+patterns (not real captured network traffic, not CIC-DDoS2019).
+
+HONESTY NOTE:
+- The feature values below are invented to resemble plausible
+  behaviour (humans browse irregularly and visit multiple pages;
+  flooding scripts send many near-identical requests to the same
+  endpoint at a steady rate). They are assumptions, not measurements.
+- The two classes are still fairly separable by design. Real traffic
+  overlaps more than this. This script demonstrates the training
+  pipeline and produces a usable demo model — it is not a validated
+  detector.
+- The column order/names here MUST match src/features.py exactly,
+  because src/app.py uses the same file to build live features.
+"""
+
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from joblib import dump
+
+try:
+    from src.features import FEATURE_COLUMNS
+except ImportError:
+    from features import FEATURE_COLUMNS
+
+np.random.seed(42)
+N = 1500
+
+# ---------------- BENIGN synthetic windows ----------------
+# Assumption: a human browsing a site sends a modest, irregular number
+# of requests per 10-second window, visits more than one page, with
+# gaps of roughly 1-4 seconds between requests.
+benign_requests = np.random.randint(1, 9, N)  # 1-8 requests per 10s
+
+benign_mean_gap = (10.0 / benign_requests) * np.random.uniform(0.7, 1.4, N)
+benign_mean_gap = np.clip(benign_mean_gap, 0.3, 10.0)
+
+benign_unique_paths = np.array([
+    np.random.randint(1, min(5, r) + 1) for r in benign_requests
+])
+
+benign = pd.DataFrame({
+    "requests_last_10s": benign_requests,
+    "requests_per_second": benign_requests / 10.0,
+    "mean_interarrival_seconds": benign_mean_gap,
+    "unique_paths_last_10s": benign_unique_paths,
+    "label": "BENIGN",
+})
+
+# ---------------- DDOS synthetic windows ----------------
+# Assumption: a flooding script sends a large, very regular number of
+# requests per 10-second window, mostly hitting the same one or two
+# endpoints, with near-zero gaps between requests.
+attack_requests = np.random.randint(40, 300, N)
+attack_mean_gap = (10.0 / attack_requests) * np.random.uniform(0.8, 1.2, N)
+attack_mean_gap = np.clip(attack_mean_gap, 0.005, 1.0)
+attack_unique_paths = np.random.randint(1, 3, N)
+
+attack = pd.DataFrame({
+    "requests_last_10s": attack_requests,
+    "requests_per_second": attack_requests / 10.0,
+    "mean_interarrival_seconds": attack_mean_gap,
+    "unique_paths_last_10s": attack_unique_paths,
+    "label": "DDOS",
+})
+
+data = pd.concat([benign, attack], ignore_index=True)
+data = data[FEATURE_COLUMNS + ["label"]]
+data.to_csv("data/traffic_features_synthetic.csv", index=False)
+
+X = data[FEATURE_COLUMNS]
+y = data["label"]
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+model = RandomForestClassifier(n_estimators=100, random_state=42)
+model.fit(X_train, y_train)
+
+predictions = model.predict(X_test)
+accuracy = accuracy_score(y_test, predictions)
+
+print("=" * 60)
+print("SYNTHETIC HTTP-BEHAVIOUR MODEL (v2)")
+print("=" * 60)
+print("MODEL ACCURACY:", round(accuracy * 100, 2), "%")
+print("\nCLASSIFICATION REPORT:\n", classification_report(y_test, predictions))
+print("CONFUSION MATRIX:\n", confusion_matrix(y_test, predictions))
+print(
+    "\nREMINDER: this accuracy is on synthetic, clearly-separated data.\n"
+    "It does NOT demonstrate real-world DDoS detection accuracy."
+)
+
+dump(model, "models/ddos_model_v2.joblib")
+print("\nModel saved: models/ddos_model_v2.joblib")
+print("Training data saved: data/traffic_features_synthetic.csv")
+</file>
+
+<file path="view_logs.py/view_logs.py">
+import sqlite3
+
+DB_PATH = "data/traffic_v2.db"
+
+conn = sqlite3.connect(DB_PATH)
+conn.row_factory = sqlite3.Row
+cur = conn.cursor()
+
+print("=== Last 20 detection events ===")
+cur.execute("SELECT * FROM detections ORDER BY id DESC LIMIT 20")
+for row in cur.fetchall():
+    print(dict(row))
+
+print("\n=== Blocked IP history ===")
+cur.execute("SELECT * FROM blocked_ips ORDER BY blocked_at DESC")
+for row in cur.fetchall():
+    print(dict(row))
+
+conn.close()
+</file>
+
+</files>
